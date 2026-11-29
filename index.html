@@ -1370,14 +1370,16 @@
     let isThisGuestActiveLiveView = false;
     let guestPresenceTimer = null;
 
-    // When this guest is Active Live View, it can capture & mirror its screen to other guests
     let guestBroadcasterStream = null;
     let guestBroadcasterPeers = {};
     let guestBroadcasterActive = false;
+    let guestBroadcastListenerAttached = false;
 
     // Mirror receiver state on Guest Control (from Host OR from Active Live View Guest)
     let hostCaptureStream = null;
     let hostPeerMap = {};
+    let hostBroadcastListenerAttached = false;
+
     let mirrorReceiverPeer = null;
     let boundMirrorSourceKey = null;
     let guestSessionId = 'guest_' + Math.random().toString(36).slice(2, 10);
@@ -1396,7 +1398,6 @@
     }
 
     function getActiveMirrorSource() {
-      // If a guest is active live view and has enabled real screen mirror broadcast, mirror from that guest
       if (
         liveViewOwner &&
         liveViewOwner.type === 'guest' &&
@@ -1546,48 +1547,59 @@
 
         const basePath = `guestMirror/${guestSessionId}`;
         await db.ref(basePath).remove();
+
+        if (!guestBroadcastListenerAttached) {
+          guestBroadcastListenerAttached = true;
+          db.ref(`${basePath}/requests`).on('child_added', async (snap) => {
+            const viewerGuestId = snap.key;
+            if (!guestBroadcasterStream || !viewerGuestId || viewerGuestId === guestSessionId) return;
+
+            if (guestBroadcasterPeers[viewerGuestId]) {
+              guestBroadcasterPeers[viewerGuestId].close();
+            }
+
+            const pc = new RTCPeerConnection(rtcConfig);
+            guestBroadcasterPeers[viewerGuestId] = pc;
+            guestBroadcasterStream.getTracks().forEach(track => pc.addTrack(track, guestBroadcasterStream));
+
+            const sessRef = db.ref(`${basePath}/sessions/${viewerGuestId}`);
+            await sessRef.remove();
+
+            sessRef.child('answer').on('value', async (ansSnap) => {
+              const ans = ansSnap.val();
+              if (ans && !pc.currentRemoteDescription) {
+                await pc.setRemoteDescription(new RTCSessionDescription(ans)).catch(() => {});
+              }
+            });
+
+            sessRef.child('viewerCandidates').on('child_added', async (candSnap) => {
+              const cand = candSnap.val();
+              if (cand) {
+                try {
+                  if (pc.remoteDescription) {
+                    await pc.addIceCandidate(new RTCIceCandidate(cand));
+                  }
+                } catch (_) {}
+              }
+            });
+
+            pc.onicecandidate = (e) => {
+              if (e.candidate) {
+                sessRef.child('broadcasterCandidates').push(e.candidate.toJSON());
+              }
+            };
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await sessRef.child('offer').set({
+              type: offer.type,
+              sdp: offer.sdp
+            });
+          });
+        }
+
         await db.ref(`${basePath}/active`).set(true);
         db.ref(`${basePath}/active`).onDisconnect().set(false);
-
-        db.ref(`${basePath}/requests`).on('child_added', async (snap) => {
-          const viewerGuestId = snap.key;
-          if (!guestBroadcasterStream || !viewerGuestId || viewerGuestId === guestSessionId) return;
-
-          if (guestBroadcasterPeers[viewerGuestId]) {
-            guestBroadcasterPeers[viewerGuestId].close();
-          }
-
-          const pc = new RTCPeerConnection(rtcConfig);
-          guestBroadcasterPeers[viewerGuestId] = pc;
-          guestBroadcasterStream.getTracks().forEach(track => pc.addTrack(track, guestBroadcasterStream));
-
-          pc.onicecandidate = (e) => {
-            if (e.candidate) {
-              db.ref(`${basePath}/sessions/${viewerGuestId}/broadcasterCandidates`).push(e.candidate.toJSON());
-            }
-          };
-
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          await db.ref(`${basePath}/sessions/${viewerGuestId}/offer`).set({
-            type: offer.type,
-            sdp: offer.sdp
-          });
-
-          db.ref(`${basePath}/sessions/${viewerGuestId}/answer`).on('value', async (ansSnap) => {
-            const ans = ansSnap.val();
-            if (ans && !pc.currentRemoteDescription) {
-              await pc.setRemoteDescription(new RTCSessionDescription(ans));
-            }
-          });
-
-          db.ref(`${basePath}/sessions/${viewerGuestId}/viewerCandidates`).on('child_added', async (candSnap) => {
-            const cand = candSnap.val();
-            if (cand && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-            }
-          });
-        });
       } catch (err) {
         console.warn('Guest mirror broadcast cancelled or unsupported:', err);
       }
@@ -1601,8 +1613,7 @@
       }
       Object.values(guestBroadcasterPeers).forEach(pc => pc.close());
       guestBroadcasterPeers = {};
-      db.ref(`guestMirror/${guestSessionId}/requests`).off();
-      db.ref(`guestMirror/${guestSessionId}`).remove();
+      db.ref(`guestMirror/${guestSessionId}/active`).set(false);
       updateGuestBroadcastButtonUI();
     }
 
@@ -1630,7 +1641,6 @@
       }
     }
 
-    // Active Live View Guest renders the actual live karaoke stream directly
     function startGuestActiveLiveStream(song) {
       const mount = document.getElementById('ctrlPreviewMount');
       const mirrorVideo = document.getElementById('ctrlLiveMirrorVideo');
@@ -1791,7 +1801,6 @@
             ? `${currentSongCache.id}_${currentSongCache.startedAt || ''}`
             : null;
           startGuestActiveLiveStream(currentSongCache);
-          // Attempt automatic screen-share mirror broadcast when approved for Live View
           startGuestLiveMirrorBroadcast();
         } else {
           stopActiveGuestPresenceHeartbeat();
@@ -2105,7 +2114,7 @@
         hostCaptureStream = null;
         Object.values(hostPeerMap).forEach(pc => pc.close());
         hostPeerMap = {};
-        db.ref('mirror').remove();
+        db.ref('mirror/hostActive').set(false);
         btn.innerText = '📡 Mirror';
         btn.classList.remove('danger');
         btn.classList.add('secondary');
@@ -2128,8 +2137,8 @@
           if (hostCaptureStream) toggleStageMirrorBroadcast();
         };
 
-        await db.ref('mirror').remove();
         await db.ref('mirror/hostActive').set(true);
+        db.ref('mirror/hostActive').onDisconnect().set(false);
       } catch (err) {
         alert('Screen share was cancelled or is not supported on this browser.');
       }
@@ -2137,6 +2146,9 @@
 
     function initStageMirrorSignaling() {
       if (!isControllerMode) {
+        if (hostBroadcastListenerAttached) return;
+        hostBroadcastListenerAttached = true;
+
         db.ref('mirror/requests').on('child_added', async (snap) => {
           const guestId = snap.key;
           if (!hostCaptureStream || !guestId) return;
@@ -2147,46 +2159,40 @@
 
           const pc = new RTCPeerConnection(rtcConfig);
           hostPeerMap[guestId] = pc;
-
           hostCaptureStream.getTracks().forEach(track => pc.addTrack(track, hostCaptureStream));
 
-          if (typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities) {
-            const videoCaps = RTCRtpSender.getCapabilities('video');
-            if (videoCaps && videoCaps.codecs) {
-              const h264Codecs = videoCaps.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
-              const otherCodecs = videoCaps.codecs.filter(c => c.mimeType.toLowerCase() !== 'video/h264');
-              const transceiver = pc.getTransceivers().find(t => t.sender && t.sender.track && t.sender.track.kind === 'video');
-              if (transceiver && typeof transceiver.setCodecPreferences === 'function' && h264Codecs.length > 0) {
-                transceiver.setCodecPreferences([...h264Codecs, ...otherCodecs]);
-              }
+          const sessRef = db.ref(`mirror/sessions/${guestId}`);
+          await sessRef.remove();
+
+          sessRef.child('answer').on('value', async (ansSnap) => {
+            const ans = ansSnap.val();
+            if (ans && !pc.currentRemoteDescription) {
+              await pc.setRemoteDescription(new RTCSessionDescription(ans)).catch(() => {});
             }
-          }
+          });
+
+          sessRef.child('guestCandidates').on('child_added', async (candSnap) => {
+            const cand = candSnap.val();
+            if (cand) {
+              try {
+                if (pc.remoteDescription) {
+                  await pc.addIceCandidate(new RTCIceCandidate(cand));
+                }
+              } catch (_) {}
+            }
+          });
 
           pc.onicecandidate = (e) => {
             if (e.candidate) {
-              db.ref(`mirror/sessions/${guestId}/hostCandidates`).push(e.candidate.toJSON());
+              sessRef.child('hostCandidates').push(e.candidate.toJSON());
             }
           };
 
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
-          await db.ref(`mirror/sessions/${guestId}/offer`).set({
+          await sessRef.child('offer').set({
             type: offer.type,
             sdp: offer.sdp
-          });
-
-          db.ref(`mirror/sessions/${guestId}/answer`).on('value', async (ansSnap) => {
-            const ans = ansSnap.val();
-            if (ans && !pc.currentRemoteDescription) {
-              await pc.setRemoteDescription(new RTCSessionDescription(ans));
-            }
-          });
-
-          db.ref(`mirror/sessions/${guestId}/guestCandidates`).on('child_added', async (candSnap) => {
-            const cand = candSnap.val();
-            if (cand && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-            }
           });
         });
       } else {
@@ -2207,6 +2213,7 @@
     function syncGuestMirrorConnection() {
       if (!isControllerMode) return;
       if (isThisGuestActiveLiveView) {
+        boundMirrorSourceKey = null;
         teardownGuestLiveMirror(false);
         return;
       }
@@ -2220,7 +2227,7 @@
         return;
       }
 
-      if (boundMirrorSourceKey === nextKey && mirrorReceiverPeer) {
+      if (boundMirrorSourceKey === nextKey && mirrorReceiverPeer && mirrorReceiverPeer.signalingState !== 'closed') {
         renderLiveViewOwnershipUI();
         return;
       }
@@ -2262,6 +2269,7 @@
           document.getElementById('ctrlPreviewBadge').classList.remove('lost');
           renderLiveViewOwnershipUI();
         } else if (pc.iceConnectionState === 'failed') {
+          boundMirrorSourceKey = null;
           teardownGuestLiveMirror(true);
           if (!isGuestSrc) setHostLostState(true);
         }
@@ -2318,7 +2326,6 @@
       await reqRef.remove();
       reqRef.onDisconnect().remove();
       sessionRef.onDisconnect().remove();
-      await reqRef.set(Date.now());
 
       sessionRef.child('offer').on('value', async (offerSnap) => {
         const offer = offerSnap.val();
@@ -2345,6 +2352,8 @@
           pendingCandidates.push(cand);
         }
       });
+
+      await reqRef.set(Date.now());
     }
 
     function teardownGuestLiveMirror(showStandby = true) {
