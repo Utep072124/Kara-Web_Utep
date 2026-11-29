@@ -1618,7 +1618,25 @@
         console.warn('Guest mirror broadcast cancelled or unsupported:', err);
       }
     }
+function stopGuestLiveMirrorBroadcast() {
+      guestBroadcasterActive = false;
+      if (guestBroadcasterStream) {
+        guestBroadcasterStream.getTracks().forEach(t => t.stop());
+        guestBroadcasterStream = null;
+      }
+      Object.values(guestBroadcasterPeers).forEach(pc => {
+        try { pc.close(); } catch (_) {}
+      });
+      guestBroadcasterPeers = {};
+      db.ref(`guestMirror/${guestSessionId}/active`).set(false);
+      updateGuestBroadcastButtonUI();
+    }
 
+    function toggleGuestLiveMirrorBroadcast() {
+      if (guestBroadcasterStream) stopGuestLiveMirrorBroadcast();
+      else startGuestLiveMirrorBroadcast();
+    }
+```[cite: 24]
     function initStageMirrorSignaling() {
       if (!isControllerMode) {
         if (hostBroadcastListenerAttached) return;
