@@ -422,6 +422,8 @@
     #ytPlayerContainer iframe,
     #ctrlYtPlayerContainer,
     #ctrlYtPlayerContainer iframe,
+    #ctrlMirrorYtPlayerContainer,
+    #ctrlMirrorYtPlayerContainer iframe,
     #ctrlPreviewMount,
     #ctrlPreviewMount iframe,
     #ctrlPreviewMount video,
@@ -431,6 +433,12 @@
       border: none;
       object-fit: contain;
       background: #000;
+    }
+
+    #ctrlPreviewMount,
+    #ctrlPreviewMount iframe,
+    #ctrlPreviewMount video {
+      pointer-events: none;
     }
 
     #ctrlLiveMirrorVideo {
@@ -1065,7 +1073,7 @@
         <button class="btn secondary" onclick="document.getElementById('localFileInput').click()">+ File</button>
         <button class="btn secondary" onclick="openController()">📱 Controller Mode</button>
         <button class="btn secondary" id="btnShareStage" onclick="toggleStageMirrorBroadcast()">📡 Mirror</button>
-        <button class="btn" onclick="toggleCustomFullscreen()">⛶ Stage</button>
+        <button class="btn" onclick="toggleCustomFullscreen('playerStage')">⛶ Stage</button>
       </div>
     </header>
 
@@ -1122,7 +1130,7 @@
         </div>
 
         <div class="stage is-standby" id="playerStage">
-          <button class="btn glass fs-exit-btn" onclick="toggleCustomFullscreen()">✕ Exit Stage</button>
+          <button class="btn glass fs-exit-btn" onclick="toggleCustomFullscreen('playerStage')">✕ Exit Stage</button>
 
           <div class="fs-mic-card" id="fsMicCard">
             <div class="fs-mic-label">On the mic</div>
@@ -1196,7 +1204,9 @@
   <div id="controllerView" class="unified-shell" data-active-view="false">
     <header>
       <div class="brand">GUEST CONTROL QR</div>
-      <div class="header-actions"></div>
+      <div class="header-actions">
+        <button class="btn" onclick="toggleCustomFullscreen('ctrlStageBox')">⛶ Stage</button>
+      </div>
     </header>
 
     <div class="right-stage-col">
@@ -1249,6 +1259,8 @@
         </div>
 
         <div class="stage" id="ctrlStageBox">
+          <button class="btn glass fs-exit-btn" onclick="toggleCustomFullscreen('ctrlStageBox')">✕ Exit Stage</button>
+
           <div class="standby-overlay" id="ctrlStandbyOverlay">
             <div class="music-symbol">𝄞</div>
             <div class="music-symbol">♯</div>
@@ -1355,11 +1367,14 @@
     let ctrlDesiredPlaying = true;
     let currentSongCache = null;
 
-    // Guest Active Live View Player state
+    // Guest Active Live View & Auto-Mirror Broadcast state
     let ctrlYtPlayer = null;
+    let ctrlMirrorYtPlayer = null;
     let ctrlActiveSongKey = null;
+    let ctrlMirrorSongKey = null;
     let isThisGuestActiveLiveView = false;
     let guestPresenceTimer = null;
+    let liveStageBroadcastData = null;
 
     let hostCaptureStream = null;
     let hostPeerMap = {};
@@ -1376,6 +1391,27 @@
 
     function isHostStageTemporarilyDisabled() {
       return Boolean(liveViewOwner && liveViewOwner.type === 'guest' && liveViewOwner.guestId);
+    }
+
+    function publishGuestLiveBroadcast() {
+      if (!isControllerMode || !isThisGuestActiveLiveView) return;
+      db.ref('state/liveStageBroadcast').set({
+        active: true,
+        guestId: guestSessionId,
+        requestorName: liveViewOwner.requestorName || 'Guest',
+        song: currentSongCache || null,
+        isPlaying: ctrlDesiredPlaying,
+        updatedAt: Date.now()
+      });
+    }
+
+    function clearGuestLiveBroadcastIfOwner() {
+      db.ref('state/liveStageBroadcast').once('value', (snap) => {
+        const val = snap.val();
+        if (val && val.guestId === guestSessionId) {
+          db.ref('state/liveStageBroadcast').remove();
+        }
+      });
     }
 
     function applyMirrorRotation() {
@@ -1478,11 +1514,14 @@
     }
 
     async function reclaimHostPriority() {
-      await db.ref('state/liveViewOwner').set({
-        type: 'host',
-        guestId: null,
-        requestorName: 'Host',
-        updatedAt: Date.now()
+      await db.ref().update({
+        'state/liveViewOwner': {
+          type: 'host',
+          guestId: null,
+          requestorName: 'Host',
+          updatedAt: Date.now()
+        },
+        'state/liveStageBroadcast': null
       });
     }
 
@@ -1493,6 +1532,94 @@
       const textEl = document.getElementById('hostApprovalText');
       if (popup) popup.classList.remove('visible');
       if (textEl) textEl.innerText = '';
+    }
+
+    function hasGuestAutoBroadcast() {
+      return Boolean(
+        liveStageBroadcastData &&
+        liveStageBroadcastData.active &&
+        liveStageBroadcastData.guestId &&
+        liveStageBroadcastData.guestId !== guestSessionId &&
+        liveViewOwner &&
+        liveViewOwner.type === 'guest' &&
+        liveViewOwner.guestId === liveStageBroadcastData.guestId
+      );
+    }
+
+    // Muted automatic broadcast stream for non-active Guest Controls when a guest is Live View
+    function syncOtherGuestAutoBroadcast() {
+      if (!isControllerMode || isThisGuestActiveLiveView) return;
+
+      const mount = document.getElementById('ctrlPreviewMount');
+      const mirrorVideo = document.getElementById('ctrlLiveMirrorVideo');
+      const standbyOverlay = document.getElementById('ctrlStandbyOverlay');
+      const cornerCtrls = document.getElementById('mirrorCornerControls');
+
+      if (!hasGuestAutoBroadcast()) {
+        ctrlMirrorSongKey = null;
+        ctrlMirrorYtPlayer = null;
+        if (!isLiveMirrorConnected) {
+          if (mount) {
+            mount.innerHTML = '';
+            mount.style.display = 'none';
+          }
+          if (standbyOverlay) standbyOverlay.classList.remove('hidden');
+        }
+        return;
+      }
+
+      const bSong = liveStageBroadcastData.song;
+      if (!bSong || !bSong.id) {
+        ctrlMirrorSongKey = null;
+        ctrlMirrorYtPlayer = null;
+        if (mount) {
+          mount.innerHTML = '';
+          mount.style.display = 'none';
+        }
+        if (standbyOverlay) standbyOverlay.classList.remove('hidden');
+        return;
+      }
+
+      if (mirrorVideo) mirrorVideo.style.display = 'none';
+      if (cornerCtrls) cornerCtrls.style.display = 'none';
+      if (standbyOverlay) standbyOverlay.classList.add('hidden');
+      if (mount) mount.style.display = 'block';
+
+      const bKey = `${bSong.id}_${bSong.startedAt || ''}`;
+      const shouldPlay = liveStageBroadcastData.isPlaying !== false;
+
+      if (ctrlMirrorSongKey !== bKey) {
+        ctrlMirrorSongKey = bKey;
+        if (bSong.type === 'local') {
+          ctrlMirrorYtPlayer = null;
+          mount.innerHTML = `<div class="placeholder" style="height:100%;display:flex;align-items:center;justify-content:center;"><p>Mirroring local stage: ${bSong.title}</p></div>`;
+          return;
+        }
+        mount.innerHTML = `<div id="ctrlMirrorYtPlayerContainer"></div>`;
+        ctrlMirrorYtPlayer = new YT.Player('ctrlMirrorYtPlayerContainer', {
+          videoId: bSong.id,
+          playerVars: {
+            autoplay: shouldPlay ? 1 : 0,
+            mute: 1,
+            playsinline: 1,
+            rel: 0,
+            iv_load_policy: 3,
+            vq: 'hd720'
+          },
+          events: {
+            onReady: (event) => {
+              event.target.mute();
+              event.target.setPlaybackQuality('hd720');
+              if (shouldPlay) event.target.playVideo();
+            }
+          }
+        });
+      } else if (ctrlMirrorYtPlayer && typeof ctrlMirrorYtPlayer.getPlayerState === 'function') {
+        ctrlMirrorYtPlayer.mute();
+        const st = ctrlMirrorYtPlayer.getPlayerState();
+        if (shouldPlay && st !== YT.PlayerState.PLAYING) ctrlMirrorYtPlayer.playVideo();
+        else if (!shouldPlay && st === YT.PlayerState.PLAYING) ctrlMirrorYtPlayer.pauseVideo();
+      }
     }
 
     // Active Live View Guest renders the actual live karaoke stream directly
@@ -1571,6 +1698,8 @@
         if (mirrorVideo) mirrorVideo.style.display = 'none';
         if (standbyOverlay) standbyOverlay.classList.remove('hidden');
       }
+
+      syncOtherGuestAutoBroadcast();
     }
 
     function startActiveGuestPresenceHeartbeat() {
@@ -1578,8 +1707,11 @@
       const presRef = db.ref(`liveViewPresence/${guestSessionId}`);
       presRef.set(Date.now());
       presRef.onDisconnect().remove();
+      db.ref('state/liveStageBroadcast').onDisconnect().remove();
+      publishGuestLiveBroadcast();
       guestPresenceTimer = setInterval(() => {
         presRef.set(Date.now());
+        publishGuestLiveBroadcast();
       }, 3000);
     }
 
@@ -1589,6 +1721,7 @@
         guestPresenceTimer = null;
       }
       db.ref(`liveViewPresence/${guestSessionId}`).remove();
+      clearGuestLiveBroadcastIfOwner();
     }
 
     function syncHostStageDisableState() {
@@ -1604,7 +1737,6 @@
         if (overlay) overlay.classList.add('visible');
         if (normalOverlay) normalOverlay.classList.add('hidden');
 
-        // Temporarily stop/clear Host local stage player while Guest Live View is active
         currentSongInstanceKey = null;
         activeMediaType = null;
         ytPlayer = null;
@@ -1612,7 +1744,6 @@
         if (mount) mount.innerHTML = '';
       } else {
         if (overlay) overlay.classList.remove('visible');
-        // Automatically re-enable Host Live Stage when no Guest Live View is active
         if (currentSongCache && currentSongCache.id) {
           const instanceKey = `${currentSongCache.id}_${currentSongCache.startedAt || ''}`;
           if (currentSongInstanceKey !== instanceKey) {
@@ -1677,7 +1808,7 @@
       }
       if (guestModeSub) {
         guestModeSub.innerText = nextIsThisGuestLive
-          ? 'Your status: Active Live View (Host Stage Disabled)'
+          ? 'Your status: Active Live View (Broadcasting to other guests)'
           : 'Your status: Mirror Live View (Muted)';
       }
 
@@ -1688,7 +1819,10 @@
           guestBadge.innerText = '🟢 ACTIVE LIVE VIEW';
         } else {
           guestBadge.classList.remove('live-owner');
-          if (!isLiveMirrorConnected && !hostMirrorEnabled) {
+          if (hasGuestAutoBroadcast()) {
+            guestBadge.classList.remove('lost');
+            guestBadge.innerText = '🔴 LIVE STAGE MIRROR (MUTED)';
+          } else if (!isLiveMirrorConnected && !hostMirrorEnabled) {
             guestBadge.innerText = '⏳ STANDBY (MIRROR OFF)';
           } else if (!isLiveMirrorConnected && hostMirrorEnabled) {
             guestBadge.innerText = '📡 MIRROR STARTING';
@@ -1697,6 +1831,8 @@
           }
         }
       }
+
+      syncOtherGuestAutoBroadcast();
     }
 
     window.addEventListener('DOMContentLoaded', () => {
@@ -1716,8 +1852,8 @@
       const ctrlStageBox = document.getElementById('ctrlStageBox');
       if (ctrlStageBox) {
         ctrlStageBox.addEventListener('click', (e) => {
-          if (e.target.closest('.mirror-corner-controls')) return;
-          if (!isThisGuestActiveLiveView) {
+          if (e.target.closest('.mirror-corner-controls') || e.target.closest('.fs-exit-btn')) return;
+          if (!isThisGuestActiveLiveView && isLiveMirrorConnected) {
             resumeGuestMirrorVideo();
           }
         });
@@ -1726,7 +1862,6 @@
       if (!isControllerMode) {
         startHostHeartbeat();
 
-        // Automatically re-enable Host Live Stage if active Guest Live View goes offline
         setInterval(() => {
           if (!isHostStageTemporarilyDisabled()) return;
           const activeGuestId = liveViewOwner.guestId;
@@ -1747,6 +1882,13 @@
           ? val
           : { type: 'host', guestId: null, requestorName: 'Host' };
         renderLiveViewOwnershipUI();
+      });
+
+      db.ref('state/liveStageBroadcast').on('value', (snap) => {
+        liveStageBroadcastData = snap.val();
+        if (isControllerMode) {
+          renderLiveViewOwnershipUI();
+        }
       });
 
       if (!isControllerMode) {
@@ -1815,6 +1957,7 @@
             document.getElementById('ctrlPreviewSinger').innerText = 'On the mic: Guest';
             if (isThisGuestActiveLiveView) {
               startGuestActiveLiveStream(null);
+              publishGuestLiveBroadcast();
             }
           }
           return;
@@ -1837,9 +1980,12 @@
           document.getElementById('ctrlCurrentSinger').innerText = `On the mic: ${singerName}`;
           document.getElementById('ctrlLandscapeMic').innerText = `On the mic: ${singerName}`;
           document.getElementById('ctrlPreviewSinger').innerText = `On the mic: ${singerName}`;
-          if (isThisGuestActiveLiveView && ctrlActiveSongKey !== instanceKey) {
-            ctrlActiveSongKey = instanceKey;
-            startGuestActiveLiveStream(song);
+          if (isThisGuestActiveLiveView) {
+            if (ctrlActiveSongKey !== instanceKey) {
+              ctrlActiveSongKey = instanceKey;
+              startGuestActiveLiveStream(song);
+            }
+            publishGuestLiveBroadcast();
           }
         }
       });
@@ -1866,12 +2012,15 @@
           }
         } else {
           ctrlDesiredPlaying = Boolean(shouldPlay);
-          if (isThisGuestActiveLiveView && ctrlYtPlayer && typeof ctrlYtPlayer.getPlayerState === 'function') {
-            const state = ctrlYtPlayer.getPlayerState();
-            if (ctrlDesiredPlaying && state !== YT.PlayerState.PLAYING) {
-              ctrlYtPlayer.playVideo();
-            } else if (!ctrlDesiredPlaying && state === YT.PlayerState.PLAYING) {
-              ctrlYtPlayer.pauseVideo();
+          if (isThisGuestActiveLiveView) {
+            publishGuestLiveBroadcast();
+            if (ctrlYtPlayer && typeof ctrlYtPlayer.getPlayerState === 'function') {
+              const state = ctrlYtPlayer.getPlayerState();
+              if (ctrlDesiredPlaying && state !== YT.PlayerState.PLAYING) {
+                ctrlYtPlayer.playVideo();
+              } else if (!ctrlDesiredPlaying && state === YT.PlayerState.PLAYING) {
+                ctrlYtPlayer.pauseVideo();
+              }
             }
           }
         }
@@ -1930,19 +2079,19 @@
       const subtitle = document.getElementById('ctrlStandbySubtitle');
       const badge = document.getElementById('ctrlPreviewBadge');
 
-      if (isLost) {
+      if (isLost && !hasGuestAutoBroadcast() && !isThisGuestActiveLiveView) {
         lostBanner.classList.add('visible');
         subtitle.innerText = 'Host signal lost — Reconnecting...';
-        if (!isLiveMirrorConnected && !isThisGuestActiveLiveView) {
+        if (!isLiveMirrorConnected) {
           badge.classList.add('lost');
           badge.innerText = '⚠ HOST LOST';
         }
       } else {
         lostBanner.classList.remove('visible');
         if (!isLiveMirrorConnected && !isThisGuestActiveLiveView) {
-          subtitle.innerText = hostMirrorEnabled
-            ? 'Mirror enabled — Connecting live video...'
-            : 'Standby — Waiting for Host Mirror';
+          subtitle.innerText = hasGuestAutoBroadcast()
+            ? `Mirroring ${liveStageBroadcastData.requestorName || 'Guest'} Live View (Muted)`
+            : (hostMirrorEnabled ? 'Mirror enabled — Connecting live video...' : 'Standby — Waiting for Host Mirror');
           badge.classList.remove('lost');
           renderLiveViewOwnershipUI();
         }
@@ -1979,7 +2128,6 @@
       }
 
       try {
-        // Host takes priority for live view first so Host Stage re-enables before screen capture
         await reclaimHostPriority();
 
         hostCaptureStream = await navigator.mediaDevices.getDisplayMedia({
@@ -2084,7 +2232,7 @@
       pc.oniceconnectionstatechange = () => {
         if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
           isLiveMirrorConnected = true;
-          if (!isThisGuestActiveLiveView) {
+          if (!isThisGuestActiveLiveView && !hasGuestAutoBroadcast()) {
             standbyOverlay.classList.add('hidden');
             videoEl.style.display = 'block';
             resumeGuestMirrorVideo();
@@ -2113,19 +2261,19 @@
         videoEl.srcObject = incomingStream;
         applyMirrorRotation();
 
-        if (!isThisGuestActiveLiveView) {
+        if (!isThisGuestActiveLiveView && !hasGuestAutoBroadcast()) {
           videoEl.style.display = 'block';
           standbyOverlay.classList.add('hidden');
           resumeGuestMirrorVideo();
         }
 
-        videoEl.onloadedmetadata = () => { if (!isThisGuestActiveLiveView) resumeGuestMirrorVideo(); };
-        videoEl.oncanplay = () => { if (!isThisGuestActiveLiveView) resumeGuestMirrorVideo(); };
+        videoEl.onloadedmetadata = () => { if (!isThisGuestActiveLiveView && !hasGuestAutoBroadcast()) resumeGuestMirrorVideo(); };
+        videoEl.oncanplay = () => { if (!isThisGuestActiveLiveView && !hasGuestAutoBroadcast()) resumeGuestMirrorVideo(); };
         videoEl.onplaying = () => {
           if (tapOverlay) tapOverlay.classList.remove('visible');
         };
         event.track.onunmute = () => {
-          if (!isThisGuestActiveLiveView) {
+          if (!isThisGuestActiveLiveView && !hasGuestAutoBroadcast()) {
             standbyOverlay.classList.add('hidden');
             resumeGuestMirrorVideo();
           }
@@ -2202,7 +2350,7 @@
         videoEl.srcObject = null;
         videoEl.style.display = 'none';
       }
-      if (!isThisGuestActiveLiveView) {
+      if (!isThisGuestActiveLiveView && !hasGuestAutoBroadcast()) {
         document.getElementById('ctrlStandbyOverlay').classList.remove('hidden');
       }
       renderLiveViewOwnershipUI();
@@ -2216,9 +2364,9 @@
       db.ref('state/command').set(action);
     }
 
-    function toggleCustomFullscreen() {
-      const stage = document.getElementById('playerStage');
-      const isCurrentlyFs = stage.classList.contains('custom-fullscreen') || document.fullscreenElement;
+    function toggleCustomFullscreen(stageId = 'playerStage') {
+      const stage = document.getElementById(stageId) || document.getElementById('playerStage');
+      const isCurrentlyFs = stage.classList.contains('custom-fullscreen') || document.fullscreenElement === stage;
 
       if (!isCurrentlyFs) {
         stage.classList.add('custom-fullscreen');
@@ -2238,10 +2386,12 @@
     }
 
     document.addEventListener('fullscreenchange', () => {
-      const stage = document.getElementById('playerStage');
-      if (!document.fullscreenElement) {
-        stage.classList.remove('custom-fullscreen');
-      }
+      ['playerStage', 'ctrlStageBox'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && document.fullscreenElement !== el) {
+          el.classList.remove('custom-fullscreen');
+        }
+      });
     });
 
     function updateUpNextLabels() {
