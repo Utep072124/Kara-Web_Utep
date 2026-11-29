@@ -1546,7 +1546,9 @@
         };
 
         const basePath = `guestMirror/${guestSessionId}`;
-        await db.ref(basePath).remove();
+        await db.ref(`${basePath}/active`).set(false);
+        await db.ref(`${basePath}/sessions`).remove();
+        await db.ref(`${basePath}/requests`).remove();
 
         if (!guestBroadcastListenerAttached) {
           guestBroadcastListenerAttached = true;
@@ -1555,36 +1557,48 @@
             if (!guestBroadcasterStream || !viewerGuestId || viewerGuestId === guestSessionId) return;
 
             if (guestBroadcasterPeers[viewerGuestId]) {
-              guestBroadcasterPeers[viewerGuestId].close();
+              try { guestBroadcasterPeers[viewerGuestId].close(); } catch (_) {}
             }
+
+            const sessRef = db.ref(`${basePath}/sessions/${viewerGuestId}`);
+            sessRef.child('answer').off();
+            sessRef.child('viewerCandidates').off();
+            await sessRef.remove();
 
             const pc = new RTCPeerConnection(rtcConfig);
             guestBroadcasterPeers[viewerGuestId] = pc;
-            guestBroadcasterStream.getTracks().forEach(track => pc.addTrack(track, guestBroadcasterStream));
+            const queuedViewerCandidates = [];
 
-            const sessRef = db.ref(`${basePath}/sessions/${viewerGuestId}`);
-            await sessRef.remove();
+            guestBroadcasterStream.getTracks().forEach(track => pc.addTrack(track, guestBroadcasterStream));
 
             sessRef.child('answer').on('value', async (ansSnap) => {
               const ans = ansSnap.val();
-              if (ans && !pc.currentRemoteDescription) {
-                await pc.setRemoteDescription(new RTCSessionDescription(ans)).catch(() => {});
+              if (!ans || pc.signalingState === 'closed') return;
+              if (!pc.currentRemoteDescription) {
+                try {
+                  await pc.setRemoteDescription(new RTCSessionDescription(ans));
+                  while (queuedViewerCandidates.length > 0) {
+                    const c = queuedViewerCandidates.shift();
+                    await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                  }
+                } catch (e) {
+                  console.warn('Guest mirror setRemoteDescription error:', e);
+                }
               }
             });
 
             sessRef.child('viewerCandidates').on('child_added', async (candSnap) => {
               const cand = candSnap.val();
-              if (cand) {
-                try {
-                  if (pc.remoteDescription) {
-                    await pc.addIceCandidate(new RTCIceCandidate(cand));
-                  }
-                } catch (_) {}
+              if (!cand || pc.signalingState === 'closed') return;
+              if (pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+              } else {
+                queuedViewerCandidates.push(cand);
               }
             });
 
             pc.onicecandidate = (e) => {
-              if (e.candidate) {
+              if (e.candidate && pc.signalingState !== 'closed') {
                 sessRef.child('broadcasterCandidates').push(e.candidate.toJSON());
               }
             };
@@ -1605,545 +1619,6 @@
       }
     }
 
-    function stopGuestLiveMirrorBroadcast() {
-      guestBroadcasterActive = false;
-      if (guestBroadcasterStream) {
-        guestBroadcasterStream.getTracks().forEach(t => t.stop());
-        guestBroadcasterStream = null;
-      }
-      Object.values(guestBroadcasterPeers).forEach(pc => pc.close());
-      guestBroadcasterPeers = {};
-      db.ref(`guestMirror/${guestSessionId}/active`).set(false);
-      updateGuestBroadcastButtonUI();
-    }
-
-    function toggleGuestLiveMirrorBroadcast() {
-      if (guestBroadcasterStream) stopGuestLiveMirrorBroadcast();
-      else startGuestLiveMirrorBroadcast();
-    }
-
-    function updateGuestBroadcastButtonUI() {
-      const btn = document.getElementById('btnGuestBroadcastMirror');
-      if (!btn) return;
-      if (!isControllerMode || !isThisGuestActiveLiveView) {
-        btn.style.display = 'none';
-        return;
-      }
-      btn.style.display = 'inline-block';
-      if (guestBroadcasterActive) {
-        btn.innerText = '🔴 Mirroring';
-        btn.classList.remove('secondary');
-        btn.classList.add('danger');
-      } else {
-        btn.innerText = '📡 Mirror';
-        btn.classList.remove('danger');
-        btn.classList.add('secondary');
-      }
-    }
-
-    function startGuestActiveLiveStream(song) {
-      const mount = document.getElementById('ctrlPreviewMount');
-      const mirrorVideo = document.getElementById('ctrlLiveMirrorVideo');
-      const standbyOverlay = document.getElementById('ctrlStandbyOverlay');
-      const tapOverlay = document.getElementById('mirrorTapPlayOverlay');
-      const cornerCtrls = document.getElementById('mirrorCornerControls');
-
-      if (mirrorVideo) mirrorVideo.style.display = 'none';
-      if (tapOverlay) tapOverlay.classList.remove('visible');
-      if (cornerCtrls) cornerCtrls.style.display = 'none';
-      if (mount) mount.style.display = 'block';
-
-      if (!song || !song.id) {
-        ctrlActiveSongKey = null;
-        ctrlYtPlayer = null;
-        if (mount) mount.innerHTML = '';
-        if (standbyOverlay) standbyOverlay.classList.remove('hidden');
-        return;
-      }
-
-      if (standbyOverlay) standbyOverlay.classList.add('hidden');
-
-      if (song.type === 'local') {
-        ctrlYtPlayer = null;
-        mount.innerHTML = `<div class="placeholder" style="height:100%;display:flex;align-items:center;justify-content:center;"><p>Playing local file on stage: ${song.title}</p></div>`;
-        return;
-      }
-
-      mount.innerHTML = `<div id="ctrlYtPlayerContainer"></div>`;
-      ctrlYtPlayer = new YT.Player('ctrlYtPlayerContainer', {
-        videoId: song.id,
-        playerVars: {
-          autoplay: ctrlDesiredPlaying ? 1 : 0,
-          playsinline: 1,
-          rel: 0,
-          iv_load_policy: 3,
-          vq: 'hd720'
-        },
-        events: {
-          onReady: (event) => {
-            event.target.unMute();
-            event.target.setPlaybackQuality('hd720');
-            if (ctrlDesiredPlaying) event.target.playVideo();
-          },
-          onStateChange: (event) => {
-            if (event.data === YT.PlayerState.ENDED) {
-              sendControl('next');
-            }
-          }
-        }
-      });
-    }
-
-    function stopGuestActiveLiveStream() {
-      ctrlActiveSongKey = null;
-      ctrlYtPlayer = null;
-      const mount = document.getElementById('ctrlPreviewMount');
-      const cornerCtrls = document.getElementById('mirrorCornerControls');
-
-      if (mount) {
-        mount.innerHTML = '';
-        mount.style.display = 'none';
-      }
-      if (cornerCtrls) cornerCtrls.style.display = 'inline-flex';
-
-      syncGuestMirrorConnection();
-    }
-
-    function startActiveGuestPresenceHeartbeat() {
-      if (guestPresenceTimer) clearInterval(guestPresenceTimer);
-      const presRef = db.ref(`liveViewPresence/${guestSessionId}`);
-      presRef.set(Date.now());
-      presRef.onDisconnect().remove();
-      guestPresenceTimer = setInterval(() => {
-        presRef.set(Date.now());
-      }, 3000);
-    }
-
-    function stopActiveGuestPresenceHeartbeat() {
-      if (guestPresenceTimer) {
-        clearInterval(guestPresenceTimer);
-        guestPresenceTimer = null;
-      }
-      db.ref(`liveViewPresence/${guestSessionId}`).remove();
-      stopGuestLiveMirrorBroadcast();
-    }
-
-    function syncHostStageDisableState() {
-      if (isControllerMode) return;
-      const disabled = isHostStageTemporarilyDisabled();
-      const overlay = document.getElementById('hostTempDisabledOverlay');
-      const guestTitle = document.getElementById('hostDisabledGuestTitle');
-      const normalOverlay = document.getElementById('normalQrOverlay');
-
-      if (disabled) {
-        const guestName = liveViewOwner.requestorName || liveViewOwner.guestId || 'Guest';
-        if (guestTitle) guestTitle.innerText = `Guest Live View is Online (${guestName})`;
-        if (overlay) overlay.classList.add('visible');
-        if (normalOverlay) normalOverlay.classList.add('hidden');
-
-        currentSongInstanceKey = null;
-        activeMediaType = null;
-        ytPlayer = null;
-        const mount = document.getElementById('mediaMount');
-        if (mount) mount.innerHTML = '';
-      } else {
-        if (overlay) overlay.classList.remove('visible');
-        if (currentSongCache && currentSongCache.id) {
-          const instanceKey = `${currentSongCache.id}_${currentSongCache.startedAt || ''}`;
-          if (currentSongInstanceKey !== instanceKey) {
-            currentSongInstanceKey = instanceKey;
-            startStream(currentSongCache);
-          }
-        } else {
-          renderStoppedUI();
-        }
-      }
-    }
-
-    function renderLiveViewOwnershipUI() {
-      const ownerIsGuest = isHostStageTemporarilyDisabled();
-      const ownerLabel = ownerIsGuest
-        ? `Guest (${liveViewOwner.requestorName || liveViewOwner.guestId})`
-        : 'Host (Priority)';
-
-      const hostOwnerText = document.getElementById('hostStageOwnerText');
-      const hostSubText = document.getElementById('hostStageSubText');
-      const hostBadge = document.getElementById('hostStageBadge');
-      if (hostOwnerText) {
-        hostOwnerText.innerText = ownerIsGuest
-          ? `Live Stage Temporarily Disabled • Guest Online (${liveViewOwner.requestorName || liveViewOwner.guestId})`
-          : 'Active Live View: Host (Priority)';
-      }
-      if (hostSubText) {
-        hostSubText.innerText = ownerIsGuest
-          ? 'Auto-enables when guest goes offline, or click Mirror to reclaim'
-          : 'Host has live view priority over guests';
-      }
-      if (hostBadge) {
-        hostBadge.classList.toggle('disabled-stage', ownerIsGuest);
-        hostBadge.innerText = ownerIsGuest
-          ? `⏸ LIVE STAGE DISABLED • GUEST: ${liveViewOwner.requestorName || liveViewOwner.guestId}`
-          : '🎬 LIVE STAGE • HOST';
-      }
-
-      syncHostStageDisableState();
-
-      const guestOwnerText = document.getElementById('guestStageOwnerText');
-      const guestModeSub = document.getElementById('guestStageModeSub');
-      const guestBadge = document.getElementById('ctrlPreviewBadge');
-      const nextIsThisGuestLive = Boolean(ownerIsGuest && liveViewOwner.guestId === guestSessionId);
-
-      if (isControllerMode && nextIsThisGuestLive !== isThisGuestActiveLiveView) {
-        isThisGuestActiveLiveView = nextIsThisGuestLive;
-        if (isThisGuestActiveLiveView) {
-          startActiveGuestPresenceHeartbeat();
-          ctrlActiveSongKey = currentSongCache && currentSongCache.id
-            ? `${currentSongCache.id}_${currentSongCache.startedAt || ''}`
-            : null;
-          startGuestActiveLiveStream(currentSongCache);
-          startGuestLiveMirrorBroadcast();
-        } else {
-          stopActiveGuestPresenceHeartbeat();
-          stopGuestActiveLiveStream();
-        }
-      }
-
-      updateGuestBroadcastButtonUI();
-
-      if (guestOwnerText) {
-        guestOwnerText.innerText = `Active Live View: ${ownerLabel}`;
-      }
-      if (guestModeSub) {
-        guestModeSub.innerText = nextIsThisGuestLive
-          ? (guestBroadcasterActive ? 'Your status: Active Live View (Mirroring to other guests)' : 'Your status: Active Live View (Tap Mirror to broadcast screen)')
-          : 'Your status: Mirror Live View (Muted)';
-      }
-
-      if (guestBadge) {
-        if (nextIsThisGuestLive) {
-          guestBadge.classList.remove('lost');
-          guestBadge.classList.add('live-owner');
-          guestBadge.innerText = '🟢 ACTIVE LIVE VIEW';
-        } else {
-          guestBadge.classList.remove('live-owner');
-          const src = getActiveMirrorSource();
-          if (!isLiveMirrorConnected && !src) {
-            guestBadge.innerText = '⏳ STANDBY (MIRROR OFF)';
-          } else if (!isLiveMirrorConnected && src) {
-            guestBadge.innerText = '📡 MIRROR STARTING';
-          } else {
-            guestBadge.innerText = '🔴 LIVE STAGE MIRROR (MUTED)';
-          }
-        }
-      }
-
-      if (isControllerMode && !isThisGuestActiveLiveView) {
-        syncGuestMirrorConnection();
-      }
-    }
-
-    window.addEventListener('DOMContentLoaded', () => {
-      const controllerUrl = APP_URL + '?controller=true';
-      const qrSrc = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(controllerUrl)}`;
-      document.querySelectorAll('.qrImgTag').forEach(img => img.src = qrSrc);
-
-      const urlParams = new URLSearchParams(window.location.search);
-      if (urlParams.get('controller') === 'true') {
-        isControllerMode = true;
-        document.getElementById('hostView').style.display = 'none';
-        document.getElementById('hostView').setAttribute('data-active-view', 'false');
-        document.getElementById('controllerView').style.display = 'flex';
-        document.getElementById('controllerView').setAttribute('data-active-view', 'true');
-      }
-
-      const ctrlStageBox = document.getElementById('ctrlStageBox');
-      if (ctrlStageBox) {
-        ctrlStageBox.addEventListener('click', (e) => {
-          if (e.target.closest('.mirror-corner-controls') || e.target.closest('.fs-exit-btn')) return;
-          if (!isThisGuestActiveLiveView) {
-            resumeGuestMirrorVideo();
-          }
-        });
-      }
-
-      if (!isControllerMode) {
-        startHostHeartbeat();
-
-        setInterval(() => {
-          if (!isHostStageTemporarilyDisabled()) return;
-          const activeGuestId = liveViewOwner.guestId;
-          db.ref(`liveViewPresence/${activeGuestId}`).once('value', (snap) => {
-            const lastSeen = Number(snap.val() || 0);
-            if (!lastSeen || (Date.now() - lastSeen > 10000)) {
-              reclaimHostPriority();
-            }
-          });
-        }, 3500);
-      }
-
-      initStageMirrorSignaling();
-
-      db.ref('state/liveViewOwner').on('value', (snap) => {
-        const val = snap.val();
-        liveViewOwner = (val && typeof val === 'object')
-          ? val
-          : { type: 'host', guestId: null, requestorName: 'Host' };
-        renderLiveViewOwnershipUI();
-      });
-
-      if (!isControllerMode) {
-        db.ref('liveViewRequests').on('value', (snap) => {
-          const all = snap.val() || {};
-          const pendingEntry = Object.entries(all)
-            .filter(([, req]) => req && req.status === 'pending')
-            .sort((a, b) => (a[1].requestedAt || 0) - (b[1].requestedAt || 0))[0];
-
-          if (!pendingEntry) {
-            hideHostApprovalPopup();
-            return;
-          }
-
-          const [key, req] = pendingEntry;
-          activeSwitchRequestKey = key;
-          activeSwitchRequestData = req;
-          const popup = document.getElementById('hostApprovalPopup');
-          const textEl = document.getElementById('hostApprovalText');
-          if (textEl) {
-            textEl.innerText = `"${req.requestorName || 'Guest'}" requested to switch to Live View. Approve or Decline?`;
-          }
-          if (popup) popup.classList.add('visible');
-        });
-      } else {
-        db.ref(`liveViewRequests/${guestSessionId}`).on('value', (snap) => {
-          const req = snap.val();
-          const statusEl = document.getElementById('guestSwitchRequestStatus');
-          if (!statusEl) return;
-          if (!req) {
-            statusEl.innerText = 'Requires Host approval';
-            return;
-          }
-          if (req.status === 'pending') {
-            statusEl.innerText = `Requested by "${req.requestorName}" — waiting for Host approval...`;
-          } else if (req.status === 'approved') {
-            statusEl.innerText = isThisGuestActiveLiveView
-              ? `Approved for "${req.requestorName}" — Live View active`
-              : 'Reverted to Mirror Live View';
-          } else if (req.status === 'declined') {
-            statusEl.innerText = `Declined for "${req.requestorName}" — back to Mirror Live View`;
-          }
-        });
-      }
-
-      db.ref('queue').on('value', (snapshot) => {
-        const data = snapshot.val();
-        queue = data ? Object.values(data) : [];
-        updateCounts();
-        renderList();
-        if (isControllerMode) {
-          renderControllerList();
-        }
-      });
-
-      db.ref('state/currentSong').on('value', (snapshot) => {
-        const song = snapshot.val();
-        currentSongCache = song;
-        if (!song || !song.id) {
-          currentSongInstanceKey = null;
-          if (!isControllerMode) {
-            if (!isHostStageTemporarilyDisabled()) renderStoppedUI();
-          } else {
-            document.getElementById('ctrlCurrentSinger').innerText = 'On the mic: Guest';
-            document.getElementById('ctrlLandscapeMic').innerText = 'On the mic: Guest';
-            document.getElementById('ctrlPreviewSinger').innerText = 'On the mic: Guest';
-            if (isThisGuestActiveLiveView) {
-              startGuestActiveLiveStream(null);
-            }
-          }
-          return;
-        }
-
-        const singerName = (song.singer && song.singer.trim()) ? song.singer.trim() : 'Guest';
-        const instanceKey = `${song.id}_${song.startedAt || ''}`;
-        if (!isControllerMode) {
-          document.getElementById('npTitle').innerText = song.title;
-          document.getElementById('hostCurrentSinger').innerText = `On the mic: ${singerName}`;
-          document.getElementById('hostLandscapeMic').innerText = `On the mic: ${singerName}`;
-          document.getElementById('fsMicSinger').innerText = singerName;
-          db.ref('state/nowPlaying').set(`${song.title} (Queue by: ${singerName})`);
-
-          if (!isHostStageTemporarilyDisabled() && currentSongInstanceKey !== instanceKey) {
-            currentSongInstanceKey = instanceKey;
-            startStream(song);
-          }
-        } else {
-          document.getElementById('ctrlCurrentSinger').innerText = `On the mic: ${singerName}`;
-          document.getElementById('ctrlLandscapeMic').innerText = `On the mic: ${singerName}`;
-          document.getElementById('ctrlPreviewSinger').innerText = `On the mic: ${singerName}`;
-          if (isThisGuestActiveLiveView && ctrlActiveSongKey !== instanceKey) {
-            ctrlActiveSongKey = instanceKey;
-            startGuestActiveLiveStream(song);
-          }
-        }
-      });
-
-      db.ref('state/isPlaying').on('value', (snapshot) => {
-        const shouldPlay = snapshot.val();
-        if (shouldPlay === null) return;
-
-        if (!isControllerMode) {
-          if (isHostStageTemporarilyDisabled()) return;
-          if (activeMediaType === 'youtube' && ytPlayer && typeof ytPlayer.getPlayerState === 'function') {
-            const state = ytPlayer.getPlayerState();
-            if (shouldPlay && state !== YT.PlayerState.PLAYING) {
-              ytPlayer.playVideo();
-            } else if (!shouldPlay && state === YT.PlayerState.PLAYING) {
-              ytPlayer.pauseVideo();
-            }
-          } else if (activeMediaType === 'local') {
-            const vid = document.getElementById('localVideoEl');
-            if (vid) {
-              if (shouldPlay && vid.paused) vid.play();
-              else if (!shouldPlay && !vid.paused) vid.pause();
-            }
-          }
-        } else {
-          ctrlDesiredPlaying = Boolean(shouldPlay);
-          if (isThisGuestActiveLiveView && ctrlYtPlayer && typeof ctrlYtPlayer.getPlayerState === 'function') {
-            const state = ctrlYtPlayer.getPlayerState();
-            if (ctrlDesiredPlaying && state !== YT.PlayerState.PLAYING) {
-              ctrlYtPlayer.playVideo();
-            } else if (!ctrlDesiredPlaying && state === YT.PlayerState.PLAYING) {
-              ctrlYtPlayer.pauseVideo();
-            }
-          }
-        }
-      });
-
-      db.ref('state/nowPlaying').on('value', (snapshot) => {
-        const title = snapshot.val() || 'Standby — No song playing';
-        document.getElementById('ctrlNpTitle').innerText = title;
-      });
-
-      db.ref('state/upNext').on('value', (snapshot) => {
-        const upNextText = snapshot.val() || 'Up Next: Queue is empty';
-        document.getElementById('npNextMini').innerText = upNextText;
-      });
-
-      if (isControllerMode) {
-        db.ref('state/tvLastSeen').on('value', (snap) => {
-          const lastSeen = Number(snap.val() || 0);
-          const isStale = !lastSeen || (Date.now() - lastSeen > 12000);
-          setHostLostState(isStale);
-        });
-
-        setInterval(() => {
-          db.ref('state/tvLastSeen').once('value', (snap) => {
-            const lastSeen = Number(snap.val() || 0);
-            const isStale = !lastSeen || (Date.now() - lastSeen > 12000);
-            setHostLostState(isStale);
-          });
-        }, 4000);
-      }
-
-      if (!isControllerMode) {
-        db.ref('state/command').on('value', (snapshot) => {
-          const cmd = snapshot.val();
-          if (!cmd) return;
-          if (cmd === 'play') ensurePlaying();
-          else if (cmd === 'pause') ensurePaused();
-          else if (cmd === 'playpause') togglePlayPause();
-          else if (cmd === 'stop') stopPlayback();
-          else if (cmd === 'next') playNext();
-          db.ref('state/command').remove();
-        });
-      }
-    });
-
-    function startHostHeartbeat() {
-      db.ref('state/tvLastSeen').set(Date.now());
-      db.ref('state/tvLastSeen').onDisconnect().set(0);
-      hostHeartbeatTimer = setInterval(() => {
-        db.ref('state/tvLastSeen').set(Date.now());
-      }, 4000);
-    }
-
-    function setHostLostState(isLost) {
-      const lostBanner = document.getElementById('hostLostIndicator');
-      const subtitle = document.getElementById('ctrlStandbySubtitle');
-      const badge = document.getElementById('ctrlPreviewBadge');
-
-      if (isLost && !activeGuestMirrorOwnerId && !isThisGuestActiveLiveView) {
-        lostBanner.classList.add('visible');
-        subtitle.innerText = 'Host signal lost — Reconnecting...';
-        if (!isLiveMirrorConnected) {
-          badge.classList.add('lost');
-          badge.innerText = '⚠ HOST LOST';
-        }
-      } else {
-        lostBanner.classList.remove('visible');
-        if (!isLiveMirrorConnected && !isThisGuestActiveLiveView) {
-          const src = getActiveMirrorSource();
-          subtitle.innerText = src
-            ? `Mirror enabled (${src.label}) — Connecting live video...`
-            : 'Standby — Waiting for Mirror';
-          badge.classList.remove('lost');
-          renderLiveViewOwnershipUI();
-        }
-      }
-    }
-
-    window.addEventListener('beforeunload', () => {
-      if (!isControllerMode) {
-        if (hostHeartbeatTimer) clearInterval(hostHeartbeatTimer);
-        db.ref('state/tvLastSeen').set(0);
-        if (hostCaptureStream) {
-          db.ref('mirror').remove();
-        }
-      } else {
-        stopActiveGuestPresenceHeartbeat();
-        db.ref(`mirror/requests/${guestSessionId}`).remove();
-        db.ref(`mirror/sessions/${guestSessionId}`).remove();
-        db.ref(`liveViewRequests/${guestSessionId}`).remove();
-      }
-    });
-
-    async function toggleStageMirrorBroadcast() {
-      const btn = document.getElementById('btnShareStage');
-      if (hostCaptureStream) {
-        hostCaptureStream.getTracks().forEach(t => t.stop());
-        hostCaptureStream = null;
-        Object.values(hostPeerMap).forEach(pc => pc.close());
-        hostPeerMap = {};
-        db.ref('mirror/hostActive').set(false);
-        btn.innerText = '📡 Mirror';
-        btn.classList.remove('danger');
-        btn.classList.add('secondary');
-        return;
-      }
-
-      try {
-        await reclaimHostPriority();
-
-        hostCaptureStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: 24, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false
-        });
-
-        btn.innerText = '🔴 Live';
-        btn.classList.remove('secondary');
-        btn.classList.add('danger');
-
-        hostCaptureStream.getVideoTracks()[0].onended = () => {
-          if (hostCaptureStream) toggleStageMirrorBroadcast();
-        };
-
-        await db.ref('mirror/hostActive').set(true);
-        db.ref('mirror/hostActive').onDisconnect().set(false);
-      } catch (err) {
-        alert('Screen share was cancelled or is not supported on this browser.');
-      }
-    }
-
     function initStageMirrorSignaling() {
       if (!isControllerMode) {
         if (hostBroadcastListenerAttached) return;
@@ -2154,36 +1629,48 @@
           if (!hostCaptureStream || !guestId) return;
 
           if (hostPeerMap[guestId]) {
-            hostPeerMap[guestId].close();
+            try { hostPeerMap[guestId].close(); } catch (_) {}
           }
+
+          const sessRef = db.ref(`mirror/sessions/${guestId}`);
+          sessRef.child('answer').off();
+          sessRef.child('guestCandidates').off();
+          await sessRef.remove();
 
           const pc = new RTCPeerConnection(rtcConfig);
           hostPeerMap[guestId] = pc;
-          hostCaptureStream.getTracks().forEach(track => pc.addTrack(track, hostCaptureStream));
+          const queuedGuestCandidates = [];
 
-          const sessRef = db.ref(`mirror/sessions/${guestId}`);
-          await sessRef.remove();
+          hostCaptureStream.getTracks().forEach(track => pc.addTrack(track, hostCaptureStream));
 
           sessRef.child('answer').on('value', async (ansSnap) => {
             const ans = ansSnap.val();
-            if (ans && !pc.currentRemoteDescription) {
-              await pc.setRemoteDescription(new RTCSessionDescription(ans)).catch(() => {});
+            if (!ans || pc.signalingState === 'closed') return;
+            if (!pc.currentRemoteDescription) {
+              try {
+                await pc.setRemoteDescription(new RTCSessionDescription(ans));
+                while (queuedGuestCandidates.length > 0) {
+                  const c = queuedGuestCandidates.shift();
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                }
+              } catch (e) {
+                console.warn('Host mirror setRemoteDescription error:', e);
+              }
             }
           });
 
           sessRef.child('guestCandidates').on('child_added', async (candSnap) => {
             const cand = candSnap.val();
-            if (cand) {
-              try {
-                if (pc.remoteDescription) {
-                  await pc.addIceCandidate(new RTCIceCandidate(cand));
-                }
-              } catch (_) {}
+            if (!cand || pc.signalingState === 'closed') return;
+            if (pc.remoteDescription) {
+              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            } else {
+              queuedGuestCandidates.push(cand);
             }
           });
 
           pc.onicecandidate = (e) => {
-            if (e.candidate) {
+            if (e.candidate && pc.signalingState !== 'closed') {
               sessRef.child('hostCandidates').push(e.candidate.toJSON());
             }
           };
@@ -2208,32 +1695,6 @@
           syncGuestMirrorConnection();
         });
       }
-    }
-
-    function syncGuestMirrorConnection() {
-      if (!isControllerMode) return;
-      if (isThisGuestActiveLiveView) {
-        boundMirrorSourceKey = null;
-        teardownGuestLiveMirror(false);
-        return;
-      }
-
-      const src = getActiveMirrorSource();
-      const nextKey = src ? `${src.kind}:${src.sourceId}` : null;
-
-      if (!nextKey) {
-        boundMirrorSourceKey = null;
-        teardownGuestLiveMirror(true);
-        return;
-      }
-
-      if (boundMirrorSourceKey === nextKey && mirrorReceiverPeer && mirrorReceiverPeer.signalingState !== 'closed') {
-        renderLiveViewOwnershipUI();
-        return;
-      }
-
-      boundMirrorSourceKey = nextKey;
-      connectGuestToMirrorSource(src);
     }
 
     async function connectGuestToMirrorSource(src) {
@@ -2315,7 +1776,7 @@
       };
 
       pc.onicecandidate = (e) => {
-        if (e.candidate) {
+        if (e.candidate && pc.signalingState !== 'closed') {
           sessionRef.child(localCandKey).push(e.candidate.toJSON());
         }
       };
@@ -2329,7 +1790,7 @@
 
       sessionRef.child('offer').on('value', async (offerSnap) => {
         const offer = offerSnap.val();
-        if (!offer || pc.currentRemoteDescription) return;
+        if (!offer || pc.currentRemoteDescription || pc.signalingState === 'closed') return;
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         while (pendingCandidates.length > 0) {
           const queuedCand = pendingCandidates.shift();
@@ -2345,7 +1806,7 @@
 
       sessionRef.child(remoteCandKey).on('child_added', async (candSnap) => {
         const cand = candSnap.val();
-        if (!cand) return;
+        if (!cand || pc.signalingState === 'closed') return;
         if (pc.remoteDescription) {
           await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
         } else {
@@ -2355,7 +1816,6 @@
 
       await reqRef.set(Date.now());
     }
-
     function teardownGuestLiveMirror(showStandby = true) {
       isLiveMirrorConnected = false;
       if (mirrorReceiverPeer) {
