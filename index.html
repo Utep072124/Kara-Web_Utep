@@ -433,11 +433,14 @@
       background: #000;
     }
 
-    #ctrlPreviewMount,
-    #ctrlPreviewMount iframe,
-    #ctrlPreviewMount video {
-      pointer-events: none;
-    }
+#ctrlPreviewMount,
+#ctrlPreviewMount video {
+  pointer-events: none;
+}
+
+#ctrlPreviewMount iframe {
+  pointer-events: auto;
+}
 
     #ctrlLiveMirrorVideo {
       width: 100%;
@@ -1543,8 +1546,9 @@
     }
 
     // Active Live View Guest real screen-share mirror broadcast to other Guest Controls
-    async function startGuestLiveMirrorBroadcast() {
-      if (!isControllerMode || !isThisGuestActiveLiveView || guestBroadcasterStream) return;
+async function startGuestLiveMirrorBroadcast() {
+  if (!isControllerMode || !isThisGuestActiveLiveView || guestBroadcasterStream) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return;
       try {
         guestBroadcasterStream = await navigator.mediaDevices.getDisplayMedia({
           video: { frameRate: 24, width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -1670,59 +1674,62 @@
       }
     }
 
-    function startGuestActiveLiveStream(song) {
-      const mount = document.getElementById('ctrlPreviewMount');
-      const mirrorVideo = document.getElementById('ctrlLiveMirrorVideo');
-      const standbyOverlay = document.getElementById('ctrlStandbyOverlay');
-      const tapOverlay = document.getElementById('mirrorTapPlayOverlay');
-      const cornerCtrls = document.getElementById('mirrorCornerControls');
+   function startGuestActiveLiveStream(song) {
+  const mount = document.getElementById('ctrlPreviewMount');
+  const mirrorVideo = document.getElementById('ctrlLiveMirrorVideo');
+  const standbyOverlay = document.getElementById('ctrlStandbyOverlay');
+  const tapOverlay = document.getElementById('mirrorTapPlayOverlay');
+  const cornerCtrls = document.getElementById('mirrorCornerControls');
 
-      if (mirrorVideo) mirrorVideo.style.display = 'none';
-      if (tapOverlay) tapOverlay.classList.remove('visible');
-      if (cornerCtrls) cornerCtrls.style.display = 'none';
-      if (mount) mount.style.display = 'block';
+  if (mirrorVideo) mirrorVideo.style.display = 'none';
+  if (tapOverlay) tapOverlay.classList.remove('visible');
+  if (cornerCtrls) cornerCtrls.style.display = 'none';
+  if (mount) mount.style.display = 'block';
 
-      if (!song || !song.id) {
-        ctrlActiveSongKey = null;
-        ctrlYtPlayer = null;
-        if (mount) mount.innerHTML = '';
-        if (standbyOverlay) standbyOverlay.classList.remove('hidden');
-        return;
-      }
+  if (!song || !song.id) {
+    ctrlActiveSongKey = null;
+    ctrlYtPlayer = null;
+    if (mount) mount.innerHTML = '';
+    if (standbyOverlay) standbyOverlay.classList.remove('hidden');
+    return;
+  }
 
-      if (standbyOverlay) standbyOverlay.classList.add('hidden');
+  if (standbyOverlay) standbyOverlay.classList.add('hidden');
 
-      if (song.type === 'local') {
-        ctrlYtPlayer = null;
-        mount.innerHTML = `<div class="placeholder" style="height:100%;display:flex;align-items:center;justify-content:center;"><p>Playing local file on stage: ${song.title}</p></div>`;
-        return;
-      }
+  if (song.type === 'local') {
+    ctrlYtPlayer = null;
+    mount.innerHTML = `<div class="placeholder" style="height:100%;display:flex;align-items:center;justify-content:center;"><p>Playing local file on stage: ${song.title}</p></div>`;
+    return;
+  }
 
-      mount.innerHTML = `<div id="ctrlYtPlayerContainer"></div>`;
-      ctrlYtPlayer = new YT.Player('ctrlYtPlayerContainer', {
-        videoId: song.id,
-        playerVars: {
-          autoplay: ctrlDesiredPlaying ? 1 : 0,
-          playsinline: 1,
-          rel: 0,
-          iv_load_policy: 3,
-          vq: 'hd720'
-        },
-        events: {
-          onReady: (event) => {
-            event.target.unMute();
-            event.target.setPlaybackQuality('hd720');
-            if (ctrlDesiredPlaying) event.target.playVideo();
-          },
-          onStateChange: (event) => {
-            if (event.data === YT.PlayerState.ENDED) {
-              sendControl('next');
-            }
-          }
+  mount.innerHTML = `<div id="ctrlYtPlayerContainer"></div>`;
+  ctrlYtPlayer = new YT.Player('ctrlYtPlayerContainer', {
+    videoId: song.id,
+    playerVars: {
+      autoplay: ctrlDesiredPlaying ? 1 : 0,
+      mute: 1,
+      playsinline: 1,
+      rel: 0,
+      iv_load_policy: 3,
+      vq: 'hd720'
+    },
+    events: {
+      onReady: (event) => {
+        event.target.setPlaybackQuality('hd720');
+        if (ctrlDesiredPlaying) {
+          event.target.playVideo();
         }
-      });
+      },
+      onStateChange: (event) => {
+        if (event.data === YT.PlayerState.CUED && ctrlDesiredPlaying) {
+          event.target.playVideo();
+        } else if (event.data === YT.PlayerState.ENDED) {
+          sendControl('next');
+        }
+      }
     }
-
+  });
+}
     function stopGuestActiveLiveStream() {
       ctrlActiveSongKey = null;
       ctrlYtPlayer = null;
@@ -2454,7 +2461,14 @@
       window.open(APP_URL + '?controller=true', '_blank');
     }
 
-    function sendControl(action) {
+function sendControl(action) {
+      if (isControllerMode && isThisGuestActiveLiveView && ctrlYtPlayer) {
+        if (action === 'play' && typeof ctrlYtPlayer.playVideo === 'function') {
+          ctrlYtPlayer.playVideo();
+        } else if (action === 'pause' && typeof ctrlYtPlayer.pauseVideo === 'function') {
+          ctrlYtPlayer.pauseVideo();
+        }
+      }
       db.ref('state/command').set(action);
     }
 
