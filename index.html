@@ -1445,23 +1445,37 @@
       applyMirrorRotation();
     }
 
+let mirrorPlayInFlight = false;
+
     function resumeGuestMirrorVideo() {
       const videoEl = document.getElementById('ctrlLiveMirrorVideo');
       const tapOverlay = document.getElementById('mirrorTapPlayOverlay');
       if (!videoEl || !videoEl.srcObject) return;
 
+      if (!videoEl.paused && videoEl.readyState >= 2) {
+        if (tapOverlay) tapOverlay.classList.remove('visible');
+        return;
+      }
+
+      if (mirrorPlayInFlight) return;
+
       videoEl.muted = true;
+      videoEl.defaultMuted = true;
       videoEl.playsInline = true;
+      mirrorPlayInFlight = true;
+
       videoEl.play().then(() => {
+        mirrorPlayInFlight = false;
         if (tapOverlay) tapOverlay.classList.remove('visible');
       }).catch((err) => {
+        mirrorPlayInFlight = false;
+        if (err && err.name === 'AbortError') return;
         console.warn('Guest mirror play() pending user tap:', err);
         if (tapOverlay && isLiveMirrorConnected && !isThisGuestActiveLiveView) {
           tapOverlay.classList.add('visible');
         }
       });
     }
-
     function openSwitchRequestModal() {
       const modal = document.getElementById('switchRequestModal');
       const input = document.getElementById('requestorNameInput');
@@ -2350,7 +2364,10 @@ async function toggleStageMirrorBroadcast() {
         videoEl.setAttribute('muted', '');
         videoEl.setAttribute('autoplay', '');
         videoEl.setAttribute('playsinline', '');
-        videoEl.srcObject = incomingStream;
+        // Replace: videoEl.srcObject = incomingStream;
+        if (videoEl.srcObject !== incomingStream) {
+          videoEl.srcObject = incomingStream;
+        }
         applyMirrorRotation();
 
         if (!isThisGuestActiveLiveView) {
@@ -2422,6 +2439,7 @@ async function toggleStageMirrorBroadcast() {
     }
 
     function teardownGuestLiveMirror(showStandby = true, updateBadge = true) {
+      mirrorPlayInFlight = false;
       isLiveMirrorConnected = false;
       if (mirrorReceiverPeer) {
         try { mirrorReceiverPeer.close(); } catch (_) {}
