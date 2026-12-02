@@ -1447,12 +1447,16 @@
 
 let mirrorPlayInFlight = false;
 
-    function resumeGuestMirrorVideo() {
+function resumeGuestMirrorVideo(forceByUserTap = false) {
       const videoEl = document.getElementById('ctrlLiveMirrorVideo');
       const tapOverlay = document.getElementById('mirrorTapPlayOverlay');
       if (!videoEl || !videoEl.srcObject) return;
 
-      if (!videoEl.paused && videoEl.readyState >= 2) {
+      if (forceByUserTap) {
+        mirrorPlayInFlight = false;
+      }
+
+      if (!forceByUserTap && !videoEl.paused && videoEl.readyState >= 2) {
         if (tapOverlay) tapOverlay.classList.remove('visible');
         return;
       }
@@ -1912,6 +1916,15 @@ async function startGuestLiveMirrorBroadcast() {
           if (e.target.closest('.mirror-corner-controls') || e.target.closest('.fs-exit-btn')) return;
           if (!isThisGuestActiveLiveView) {
             resumeGuestMirrorVideo();
+          }
+        });
+      }
+const tapOverlayEl = document.getElementById('mirrorTapPlayOverlay');
+      if (tapOverlayEl) {
+        tapOverlayEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (!isThisGuestActiveLiveView) {
+            resumeGuestMirrorVideo(true);
           }
         });
       }
