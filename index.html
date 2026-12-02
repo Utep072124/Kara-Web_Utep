@@ -1413,6 +1413,9 @@
     }
 
     function getActiveMirrorSource() {
+      if (hostMirrorEnabled) {
+        return { kind: 'host', sourceId: 'host', label: 'Host' };
+      }
       if (
         liveViewOwner &&
         liveViewOwner.type === 'guest' &&
@@ -1421,9 +1424,6 @@
         activeGuestMirrorOwnerId === liveViewOwner.guestId
       ) {
         return { kind: 'guest', sourceId: liveViewOwner.guestId, label: liveViewOwner.requestorName || 'Guest' };
-      }
-      if (hostMirrorEnabled) {
-        return { kind: 'host', sourceId: 'host', label: 'Host' };
       }
       return null;
     }
@@ -2345,7 +2345,7 @@ async function toggleStageMirrorBroadcast() {
           if (!isThisGuestActiveLiveView) {
             document.getElementById('ctrlPreviewBadge').innerText = '🔴 LIVE STAGE MIRROR (MUTED)';
           }
-        } else if (pc.iceConnectionState === 'failed') {
+        } else if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
           boundMirrorSourceKey = null;
           teardownGuestLiveMirror(true, true);
           if (!isGuestSrc) setHostLostState(true);
