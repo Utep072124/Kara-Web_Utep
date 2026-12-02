@@ -2143,45 +2143,51 @@ async function startGuestLiveMirrorBroadcast() {
       }
     });
 
-    async function toggleStageMirrorBroadcast() {
-      const btn = document.getElementById('btnShareStage');
-      if (hostCaptureStream) {
-        hostCaptureStream.getTracks().forEach(t => t.stop());
-        hostCaptureStream = null;
-        Object.values(hostPeerMap).forEach(pc => {
-          try { pc.close(); } catch (_) {}
-        });
-        hostPeerMap = {};
-        db.ref('mirror/hostActive').set(false);
-        btn.innerText = '📡 Mirror';
-        btn.classList.remove('danger');
-        btn.classList.add('secondary');
-        return;
-      }
+async function toggleStageMirrorBroadcast() {
+  const btn = document.getElementById('btnShareStage');
+  if (hostCaptureStream) {
+    hostCaptureStream.getTracks().forEach(t => t.stop());
+    hostCaptureStream = null;
+    Object.values(hostPeerMap).forEach(pc => {
+      try { pc.close(); } catch (_) {}
+    });
+    hostPeerMap = {};
+    db.ref('mirror/hostActive').set(false);
+    btn.innerText = '📡 Mirror';
+    btn.classList.remove('danger');
+    btn.classList.add('secondary');
+    return;
+  }
 
-      try {
-        await reclaimHostPriority();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    alert('Screen sharing (getDisplayMedia) is not supported in this browser.');
+    return;
+  }
 
-        hostCaptureStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: 24, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false
-        });
+  try {
+    // Must run FIRST inside the click handler before any await DB call for Safari gesture rules
+    hostCaptureStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 24, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
 
-        btn.innerText = '🔴 Live';
-        btn.classList.remove('secondary');
-        btn.classList.add('danger');
+    await reclaimHostPriority();
 
-        hostCaptureStream.getVideoTracks()[0].onended = () => {
-          if (hostCaptureStream) toggleStageMirrorBroadcast();
-        };
+    btn.innerText = '🔴 Live';
+    btn.classList.remove('secondary');
+    btn.classList.add('danger');
 
-        await db.ref('mirror/hostActive').set(true);
-        db.ref('mirror/hostActive').onDisconnect().set(false);
-      } catch (err) {
-        alert('Screen share was cancelled or is not supported on this browser.');
-      }
-    }
+    hostCaptureStream.getVideoTracks()[0].onended = () => {
+      if (hostCaptureStream) toggleStageMirrorBroadcast();
+    };
 
+    await db.ref('mirror/hostActive').set(true);
+    db.ref('mirror/hostActive').onDisconnect().set(false);
+  } catch (err) {
+    console.error('Host mirror broadcast error:', err);
+    alert(`Mirror failed (${err.name || 'Error'}): ${err.message || 'Screen share cancelled or unsupported.'}`);
+  }
+}
     function initStageMirrorSignaling() {
       if (!isControllerMode) {
         if (hostBroadcastListenerAttached) return;
